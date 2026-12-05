@@ -75,6 +75,7 @@ add_subdirectory(02_no_buffer_triangle)
 add_subdirectory(03_buffer_triangle)
 add_subdirectory(04_simple_texture)
 add_subdirectory(05_ImGUI)
+add_subdirectory(06_Compute)
 
 add_compile_definitions(
 	WIN32_LEAN_AND_MEAN NOMINMAX
