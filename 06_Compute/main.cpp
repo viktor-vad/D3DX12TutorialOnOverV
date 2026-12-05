@@ -82,10 +82,17 @@ SDL_AppResult SDL_AppInit( void** appstate, int argc, char** argv )
 
 SDL_AppResult SDL_AppIterate( void* appstate )
 {
+    static Uint64 StartTick = SDL_GetTicks();
+    static Uint64 LastTick = SDL_GetTicks();
+    Uint64 CurrentTick = SDL_GetTicks();
+    float ElapsedTimeInSec = static_cast<float>(CurrentTick - StartTick) / 1000.0f;
+    float DeltaTimeInSec = static_cast<float>(CurrentTick - LastTick) / 1000.0f;
+
     ImGui_ImplSDL3_NewFrame();
-    app.update();
+    app.update(ElapsedTimeInSec, DeltaTimeInSec);
     app.render();
 
+    LastTick = CurrentTick;
     return SDL_APP_CONTINUE;
 }
 

@@ -59,7 +59,7 @@ function (compile_shader_file)
 	add_custom_target(${SHADER_OUTPUT_TARGET}
 	
 		COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${SHADER_TARGET}>/shaders"
-		COMMAND slang::slangc ${SLANGC_OPTIONS} -profile sm_6_0 -stage ${SHADER_STAGE} -entry ${SHADER_ENTRY} -target dxil -o "$<TARGET_FILE_DIR:${SHADER_TARGET}>/shaders/${SHADER_BASEFILENAME}_${SHADER_STAGE}.dxil" ${SHADER_FILE}
+		COMMAND slang::slangc ${SLANGC_OPTIONS} -profile sm_6_0 -stage ${SHADER_STAGE} -entry ${SHADER_ENTRY} -target dxil -o "$<TARGET_FILE_DIR:${SHADER_TARGET}>/shaders/${SHADER_BASEFILENAME}_${SHADER_STAGE}.dxil" -reflection-json "$<TARGET_FILE_DIR:${SHADER_TARGET}>/shaders/${SHADER_BASEFILENAME}_${SHADER_STAGE}.json" ${SHADER_FILE}
 		DEPENDS ${SHADER_FILE}
 		VERBATIM
 		COMMAND_EXPAND_LISTS

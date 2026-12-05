@@ -11,7 +11,7 @@ public:
 
     void initDX12( void* _hwnd );
     void cleanup();
-    void update();
+    void update(float ElapsedTimeInSec, float DeltaTimeInSec);
     void render();
     void resize();
 

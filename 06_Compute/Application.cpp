@@ -55,7 +55,7 @@ public:
 
     void initDX12(HWND);
     void cleanup();
-    void update();
+    void update(float ElapsedTimeInSec, float DeltaTimeInSec);
     void render();
     void renderImGui();
     void resize();
@@ -124,7 +124,7 @@ public:
     // Compute shader
     ComPtr<ID3D12PipelineState> csPipelineState;
     ComPtr<ID3D12RootSignature> csRootSignature;
-    //ComPtr<ID3D12Resource> AspectRatioBufferCbv;
+    ComPtr<ID3D12Resource> CSParametersBufferSrv;
 
     // ImGui
     struct ImGuiContext
@@ -210,13 +210,31 @@ public:
 
     } imguiContext;
 
-    struct alignas( D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT ) AspectRatioBuffer
+
+    struct ViewParameters
     {
-        XMFLOAT2 aspectRatio;
-    }* pAspectRatioBufferData = nullptr;
+        unsigned int width;
+        unsigned int height;
+        XMFLOAT2 NDC2World_rows[ 3 ];
+    };
+
+    struct LissajousParameters
+    {
+        float a;
+        float b;
+        float ElapsedTimeInSec;
+    };
+
+    struct CSParametersBuffer
+    {
+        ViewParameters view;
+        LissajousParameters lissajous;
+    }* pCSParametersBufferData = nullptr;
+
     float zoom = 1.0f;
 
-    static_assert( sizeof( AspectRatioBuffer ) % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT == 0, "AspectRatioBuffer size must be aligned to D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT" );
+
+    
 
     // synchronization objects
     ComPtr<ID3D12Fence> fence;
@@ -501,12 +519,14 @@ void Application::ApplicationImpl::createPipelineState()
 
     // Compute shader pipeline state
 
-    CD3DX12_ROOT_PARAMETER1 csRootParameters[ 1 ] = {};
+    CD3DX12_ROOT_PARAMETER1 csRootParameters[ 2 ] = {};
     CD3DX12_DESCRIPTOR_RANGE1 csRange;
     csRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0);
     csRootParameters[ 0 ].InitAsDescriptorTable(1, &csRange);
+    csRootParameters[ 1 ].InitAsShaderResourceView( 0, 0, D3D12_ROOT_DESCRIPTOR_FLAG_NONE, D3D12_SHADER_VISIBILITY_ALL );
+
     CD3DX12_VERSIONED_ROOT_SIGNATURE_DESC  csVersionedRootSignatureDesc;
-    csVersionedRootSignatureDesc.Init_1_1( 1, csRootParameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE );
+    csVersionedRootSignatureDesc.Init_1_1( 2, csRootParameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE );
 
     ComPtr<ID3DBlob> csSignature;
     ComPtr<ID3DBlob> csError;
@@ -565,9 +585,9 @@ void Application::ApplicationImpl::uploadResourceData(ComPtr<ID3D12Resource> res
 
 void Application::ApplicationImpl::loadAssets()
 {
-    /*{
+    {
         CD3DX12_HEAP_PROPERTIES heapProps( D3D12_HEAP_TYPE_UPLOAD );
-        CD3DX12_RESOURCE_DESC bufferDesc = CD3DX12_RESOURCE_DESC::Buffer( sizeof( AspectRatioBuffer ) );
+        CD3DX12_RESOURCE_DESC bufferDesc = CD3DX12_RESOURCE_DESC::Buffer( sizeof( CSParametersBuffer ) );
 
         ThrowIfFailed( device->CreateCommittedResource(
             &heapProps,
@@ -575,19 +595,19 @@ void Application::ApplicationImpl::loadAssets()
             &bufferDesc,
             D3D12_RESOURCE_STATE_GENERIC_READ,
             nullptr,
-            IID_PPV_ARGS( &AspectRatioBufferCbv ) ) );
+            IID_PPV_ARGS( &CSParametersBufferSrv ) ) );
 
-        AspectRatioBufferCbv->SetName( L"Aspect Ratio Buffer CBV" );
+        CSParametersBufferSrv->SetName( L"CS Structured Buffer SRV" );
 
-        D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
-        cbvDesc.BufferLocation = AspectRatioBufferCbv->GetGPUVirtualAddress();
-        cbvDesc.SizeInBytes = sizeof( AspectRatioBuffer );
+        /*D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
+        cbvDesc.BufferLocation = CSParametersBufferSrv->GetGPUVirtualAddress();
+        cbvDesc.SizeInBytes = sizeof( CSParametersBuffer );
 
-        device->CreateConstantBufferView( &cbvDesc, cbvSrvUavDescriptorHeap->GetCPUDescriptorHandleForHeapStart() );
+        device->CreateConstantBufferView( &cbvDesc, cbvSrvUavDescriptorHeap->GetCPUDescriptorHandleForHeapStart() );*/
 
         CD3DX12_RANGE readRange( 0, 0 );
-        ThrowIfFailed( AspectRatioBufferCbv->Map( 0, &readRange, reinterpret_cast<void**>( &pAspectRatioBufferData ) ) );
-    }*/
+        ThrowIfFailed( CSParametersBufferSrv->Map( 0, &readRange, reinterpret_cast<void**>( &pCSParametersBufferData ) ) );
+    }
     
     {
         CD3DX12_HEAP_PROPERTIES heapProps( D3D12_HEAP_TYPE_DEFAULT );
@@ -680,23 +700,6 @@ void Application::ApplicationImpl::createWinSizedResources( UINT width, UINT hei
 
     device->CreateUnorderedAccessView( texture.Get(), nullptr, &uavDesc,
                                        CD3DX12_CPU_DESCRIPTOR_HANDLE( cbvSrvUavDescriptorHeap->GetCPUDescriptorHandleForHeapStart() ).Offset( 0, cbvSrvUavDescriptorSize ) );
-
-    // temp
-    std::vector<float> texData( width * height, 0.0f );
-    for ( UINT j = 0; j < height; ++j )
-    {
-        for ( UINT i = 0; i < width; ++i )
-        {
-            texData[ j * width + i ] = float( i ) / float( width );
-        }
-    }
-
-    D3D12_SUBRESOURCE_DATA subResourceData = {};
-    subResourceData.pData = texData.data();
-    subResourceData.RowPitch = width * sizeof( float );
-    subResourceData.SlicePitch = subResourceData.RowPitch * height;
-
-    uploadResourceData( texture, &subResourceData, 0, 1, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE );
 }
 
 void Application::ApplicationImpl::initDX12(HWND hwnd)
@@ -781,13 +784,24 @@ CD3DX12_SHADER_BYTECODE Application::ApplicationImpl::createShaderBytecode( std:
     return CD3DX12_SHADER_BYTECODE(shaderRaw.data(), shaderRaw.size());
 }
 
-void Application::ApplicationImpl::update()
+void Application::ApplicationImpl::update(float ElapsedTimeInSec, float DeltaTimeInSec)
 {
+
+    pCSParametersBufferData->view.width = static_cast<unsigned int>( viewport.Width );
+    pCSParametersBufferData->view.height = static_cast<unsigned int>( viewport.Height );
+
     float aspectRatio = viewport.Width / viewport.Height;
 
-    //pAspectRatioBufferData->aspectRatio = ( ( aspectRatio >= 1.0f ) ? XMFLOAT2( 1.0f / aspectRatio, 1.0f ) : XMFLOAT2( 1.0f, aspectRatio ) );
-    //pAspectRatioBufferData->aspectRatio.x *= zoom;
-    //pAspectRatioBufferData->aspectRatio.y *= zoom;
+    XMFLOAT2 aspectRatioScale = ( ( aspectRatio >= 1.0f ) ? XMFLOAT2( aspectRatio, 1.0f ) : XMFLOAT2( 1.0f, 1.0f / aspectRatio ) );
+
+    XMFLOAT2 worldViewport[ 2 ] = { XMFLOAT2( -aspectRatioScale.x / zoom, -aspectRatioScale.y / zoom ), XMFLOAT2( aspectRatioScale.x / zoom, aspectRatioScale.y / zoom ) };
+
+    pCSParametersBufferData->view.NDC2World_rows[ 0 ] = XMFLOAT2( (worldViewport[ 1 ].x - worldViewport[ 0 ].x) / float(viewport.Width), 0.0f );
+    pCSParametersBufferData->view.NDC2World_rows[ 1 ] = XMFLOAT2( 0.0f, ( worldViewport[ 0 ].y - worldViewport[ 1 ].y ) / float( viewport.Height ) );
+    pCSParametersBufferData->view.NDC2World_rows[ 2 ] = XMFLOAT2( worldViewport[ 0 ].x, worldViewport[ 1 ].y );
+    pCSParametersBufferData->lissajous.a = 3.0f;
+    pCSParametersBufferData->lissajous.b = 2.0f;
+    pCSParametersBufferData->lissajous.ElapsedTimeInSec = ElapsedTimeInSec;
 }
 
 void Application::ApplicationImpl::recordCommandList()
@@ -802,6 +816,7 @@ void Application::ApplicationImpl::recordCommandList()
     commandList->SetPipelineState( csPipelineState.Get() );
     commandList->SetComputeRootSignature( csRootSignature.Get() );
     commandList->SetComputeRootDescriptorTable( 0, CD3DX12_GPU_DESCRIPTOR_HANDLE( cbvSrvUavDescriptorHeap->GetGPUDescriptorHandleForHeapStart() ) );
+    commandList->SetComputeRootShaderResourceView( 1, CSParametersBufferSrv->GetGPUVirtualAddress() );
 
     auto texturePS2UAV = CD3DX12_RESOURCE_BARRIER::Transition(
         texture.Get(),
@@ -927,7 +942,7 @@ void Application::ApplicationImpl::handleEvent( const SDL_Event& event )
     switch ( event.type )
     {
     case SDL_EVENT_MOUSE_WHEEL:
-        zoom *= powf( 1.1f, static_cast<float>( event.wheel.y ) );
+        zoom *= powf( 0.9f, static_cast<float>( event.wheel.y ) );
         break;
     default:
         break;
@@ -950,9 +965,9 @@ void Application::cleanup()
     pimpl.get()->cleanup();
 }
 
-void Application::update()
+void Application::update(float ElapsedTimeInSec, float DeltaTimeInSec)
 {
-    pimpl.get()->update();
+    pimpl.get()->update(ElapsedTimeInSec, DeltaTimeInSec);
 }
 
 void Application::render()
