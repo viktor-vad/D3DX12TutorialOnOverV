@@ -8,6 +8,7 @@ set_property(TARGET ${TARGET_NAME} PROPERTY CXX_STANDARD 20)
 target_link_libraries(${TARGET_NAME} PRIVATE SDL3::SDL3)
 target_link_libraries(${TARGET_NAME} PRIVATE dxguid dxgi Microsoft::DirectX12-Layers Microsoft::DirectX12-Core Microsoft::DirectX-Headers Microsoft::DirectX-Guids Microsoft::DirectX12-Agility)
 target_link_libraries(${TARGET_NAME} PRIVATE Microsoft::WinPixEventRuntime)
+target_link_libraries(${TARGET_NAME} PRIVATE WIL::WIL)
 
 find_package(Stb REQUIRED)
 target_include_directories(${TARGET_NAME}  PRIVATE ${Stb_INCLUDE_DIR})

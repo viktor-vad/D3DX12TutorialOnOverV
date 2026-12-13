@@ -16,6 +16,7 @@ find_package(directx-headers CONFIG REQUIRED)
 find_package(directx12-agility CONFIG REQUIRED)
 find_package(slang CONFIG REQUIRED)
 find_package(winpixevent CONFIG REQUIRED)
+find_package(wil CONFIG REQUIRED)
 
 function (compile_shader_file)
 	cmake_parse_arguments ("SHADER" "" "TARGET;FILE;STAGE;ENTRY" ""

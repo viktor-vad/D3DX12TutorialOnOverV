@@ -14,6 +14,9 @@
 // ComPtr
 #include <wrl/client.h>
 
+//handle RAII
+#include <wil/resource.h>
+
 // d3d12 headers
 #include <directx/d3d12.h>
 #include <directx/d3dx12.h>
@@ -48,6 +51,142 @@ using Microsoft::WRL::ComPtr;
 using namespace DirectX;
 using namespace DirectX::PackedVector;
 
+#pragma region Helper functions
+static inline void ThrowIfFailed(HRESULT hr)
+{
+    if (FAILED(hr))
+    {
+        static char s_str[64] = {};
+        sprintf_s(s_str, "**ERROR** Fatal Error with HRESULT of %08X\n", static_cast<unsigned int>(hr));
+#ifdef _DEBUG
+        OutputDebugStringA(s_str);
+        __debugbreak();
+#endif
+        sprintf_s(s_str, "Failure with HRESULT of %08X", static_cast<unsigned int>(hr));
+
+        throw std::runtime_error(s_str);
+    }
+} 
+
+static inline HRESULT ReadFileToBlob(
+    const std::filesystem::path& path,
+    std::vector<BYTE>& blob)
+{
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file)
+        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+
+    const std::streamsize size = file.tellg();
+    if (size < 0)
+        return E_FAIL;
+
+    file.seekg(0, std::ios::beg);
+
+    blob.resize(static_cast<size_t>(size));
+    if (!file.read(reinterpret_cast<char*>(blob.data()), size))
+    {
+        return E_FAIL;
+    }
+
+    return S_OK;
+}
+
+static inline D3D12_SUBRESOURCE_DATA BufferSubResourceData( const void* data, SIZE_T dataSize )
+{
+    D3D12_SUBRESOURCE_DATA subresourceData = {};
+    subresourceData.pData = data;
+    subresourceData.RowPitch = dataSize;
+    subresourceData.SlicePitch = subresourceData.RowPitch;
+    return subresourceData;
+}
+
+#pragma endregion
+
+// ImGui
+struct ImGuiAppContext
+{
+    ComPtr<ID3D12DescriptorHeap> srvDescriptorHeap;
+    UINT srcDescriptorSize = 0;
+
+    static constexpr UINT MAX_IMGUI_DESCRIPTOR_COUNT = 64;
+    std::array<UINT, MAX_IMGUI_DESCRIPTOR_COUNT> freeDescriptorIndices = {0};
+    UINT numFreeDescriptors = MAX_IMGUI_DESCRIPTOR_COUNT;
+
+    void init( IDXGISwapChain4* pSwapChain, ID3D12CommandQueue* pCommandQueue )
+    {
+        ComPtr<ID3D12Device> device;
+        pSwapChain->GetDevice( IID_PPV_ARGS( &device ) );
+
+        D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc = {};
+        srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        srvHeapDesc.NumDescriptors = MAX_IMGUI_DESCRIPTOR_COUNT;
+        srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        ThrowIfFailed( device->CreateDescriptorHeap( &srvHeapDesc, IID_PPV_ARGS( &srvDescriptorHeap ) ) );
+        srvDescriptorHeap->SetName( L"ImGui SRV Descriptor Heap" );
+
+        srcDescriptorSize = device->GetDescriptorHandleIncrementSize( D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV );
+
+        for ( UINT i = 0; i < MAX_IMGUI_DESCRIPTOR_COUNT; ++i )
+        {
+            freeDescriptorIndices[ MAX_IMGUI_DESCRIPTOR_COUNT - 1 - i ] = i;
+        }
+
+        DXGI_SWAP_CHAIN_DESC1 swapChainDesc;
+        pSwapChain->GetDesc1( &swapChainDesc );
+
+        ImGui_ImplDX12_InitInfo init_info = {};
+        init_info.Device = device.Get();
+        init_info.RTVFormat = swapChainDesc.Format;
+        init_info.DSVFormat = DXGI_FORMAT_UNKNOWN;
+        init_info.NumFramesInFlight = swapChainDesc.BufferCount;
+        init_info.CommandQueue = pCommandQueue;
+        init_info.UserData = this;
+
+        init_info.SrvDescriptorHeap = srvDescriptorHeap.Get();
+        init_info.SrvDescriptorAllocFn = []( ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE* out_cpu_desc_handle, D3D12_GPU_DESCRIPTOR_HANDLE* out_gpu_desc_handle )
+        {
+            ImGuiAppContext* context = reinterpret_cast<ImGuiAppContext*>( info->UserData );
+            if ( context->numFreeDescriptors == 0 )
+            {
+                throw std::runtime_error( "ImGui_ImplDX12_InitInfo: No free SRV descriptors available" );
+            }
+
+            UINT descIdx = context->freeDescriptorIndices[ --context->numFreeDescriptors ];
+
+            CD3DX12_CPU_DESCRIPTOR_HANDLE cpuHandle( context->srvDescriptorHeap->GetCPUDescriptorHandleForHeapStart(), descIdx, context->srcDescriptorSize );
+            *out_cpu_desc_handle = cpuHandle;
+
+            CD3DX12_GPU_DESCRIPTOR_HANDLE gpuHandle( context->srvDescriptorHeap->GetGPUDescriptorHandleForHeapStart(), descIdx, context->srcDescriptorSize );
+            *out_gpu_desc_handle = gpuHandle;
+
+        };
+
+        init_info.SrvDescriptorFreeFn = []( ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE cpu_desc_handle, D3D12_GPU_DESCRIPTOR_HANDLE gpu_desc_handle )
+        {
+            ImGuiAppContext* context = reinterpret_cast<ImGuiAppContext*>( info->UserData );
+            SIZE_T descIdx = ( cpu_desc_handle.ptr - context->srvDescriptorHeap->GetCPUDescriptorHandleForHeapStart().ptr ) / context->srcDescriptorSize;
+
+            if ( ( descIdx >= MAX_IMGUI_DESCRIPTOR_COUNT )
+                 || ( gpu_desc_handle.ptr - context->srvDescriptorHeap->GetGPUDescriptorHandleForHeapStart().ptr ) / context->srcDescriptorSize != descIdx )
+            {
+                throw std::runtime_error( "ImGui_ImplDX12_InitInfo: Invalid SRV descriptor index" );
+            }
+            context->freeDescriptorIndices[ context->numFreeDescriptors++ ] = static_cast<UINT>( descIdx );
+        };
+
+        ImGui_ImplDX12_Init( &init_info );
+    }
+
+    void shutdown()
+    {
+        ImGui_ImplDX12_Shutdown();
+        srvDescriptorHeap.Reset();
+        numFreeDescriptors = 0;
+    }
+
+};
+
+#pragma region ApplicationImpl declaration
 class Application::ApplicationImpl
 {
 public:
@@ -64,20 +203,24 @@ public:
     void createDXGIFactory( HWND hwnd );
     void createDevice();
     void createCommandQueueObjects();
+    void createComputeCommandQueueObjects();
     void createSwapChain( HWND hwnd );
     void createRTVHeap();
     void createRTVs();
     void createSyncObjects();
     void createCBVSRVUAVHeap();
     void createPipelineState();
+    void createComputePipelineState();
     void uploadResourceData(ComPtr<ID3D12Resource> resource, D3D12_SUBRESOURCE_DATA* subResourceData, UINT firstSubresource = 0, UINT numSubresources = 1, D3D12_RESOURCE_STATES stateAfter = D3D12_RESOURCE_STATE_GENERIC_READ );
     void loadAssets();
     void initImGuiDx12();
     void createWinSizedResources(UINT width, UINT height);
 
     void recordCommandList();
+    void recordComputeCommandList();
     void waitFrame2Finish();
-    void nextFrame();
+    void beginFrame();
+    void endFrame();
 
     CD3DX12_SHADER_BYTECODE createShaderBytecode(std::string_view shaderFileName, std::vector<BYTE>& shaderRaw);
 
@@ -122,93 +265,28 @@ public:
     ComPtr<ID3D12Resource> LUT;
 
     // Compute shader
+    ComPtr<ID3D12CommandQueue> csCommandQueue;
+    ComPtr<ID3D12GraphicsCommandList> csCommandList;
+    ComPtr<ID3D12CommandAllocator> csCommandAllocator;
+
     ComPtr<ID3D12PipelineState> csPipelineState;
     ComPtr<ID3D12RootSignature> csRootSignature;
     ComPtr<ID3D12Resource> CSParametersBufferSrv;
 
-    // ImGui
-    struct ImGuiContext
-    {
-        ComPtr<ID3D12DescriptorHeap> srvDescriptorHeap;
-        UINT srcDescriptorSize = 0;
+    // synchronization objects
+    ComPtr<ID3D12Fence> fence;
+    wil::unique_handle fenceEvent;
+    UINT64 fenceToWaitFor = 0;
 
-        static constexpr UINT MAX_IMGUI_DESCRIPTOR_COUNT = 64;
-        std::array<UINT, MAX_IMGUI_DESCRIPTOR_COUNT> freeDescriptorIndices;
-        UINT numFreeDescriptors = MAX_IMGUI_DESCRIPTOR_COUNT;
+    ComPtr<ID3D12Fence> csFence;
+    UINT64 csFenceToWaitFor = 0;
 
-        void init( IDXGISwapChain4* pSwapChain, ID3D12CommandQueue* pCommandQueue )
-        {
-            ComPtr<ID3D12Device> device;
-            pSwapChain->GetDevice( IID_PPV_ARGS( &device ) );
+    static constexpr D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL_12_0;
 
-            D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc = {};
-            srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            srvHeapDesc.NumDescriptors = MAX_IMGUI_DESCRIPTOR_COUNT;
-            srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-            ThrowIfFailed( device->CreateDescriptorHeap( &srvHeapDesc, IID_PPV_ARGS( &srvDescriptorHeap ) ) );
-            srvDescriptorHeap->SetName( L"ImGui SRV Descriptor Heap" );
 
-            srcDescriptorSize = device->GetDescriptorHandleIncrementSize( D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV );
+    ComPtr<IDXGIAdapter4> GetAdapter();
 
-            for ( UINT i = 0; i < MAX_IMGUI_DESCRIPTOR_COUNT; ++i )
-            {
-                freeDescriptorIndices[ MAX_IMGUI_DESCRIPTOR_COUNT - 1 - i ] = i;
-            }
-
-            DXGI_SWAP_CHAIN_DESC1 swapChainDesc;
-            pSwapChain->GetDesc1( &swapChainDesc );
-
-            ImGui_ImplDX12_InitInfo init_info = {};
-            init_info.Device = device.Get();
-            init_info.RTVFormat = swapChainDesc.Format;
-            init_info.DSVFormat = DXGI_FORMAT_UNKNOWN;
-            init_info.NumFramesInFlight = swapChainDesc.BufferCount;
-            init_info.CommandQueue = pCommandQueue;
-            init_info.UserData = this;
-
-            init_info.SrvDescriptorHeap = srvDescriptorHeap.Get();
-            init_info.SrvDescriptorAllocFn = []( ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE* out_cpu_desc_handle, D3D12_GPU_DESCRIPTOR_HANDLE* out_gpu_desc_handle )
-            {
-                ImGuiContext* context = reinterpret_cast<ImGuiContext*>( info->UserData );
-                if ( context->numFreeDescriptors == 0 )
-                {
-                    throw std::runtime_error( "ImGui_ImplDX12_InitInfo: No free SRV descriptors available" );
-                }
-
-                UINT descIdx = context->freeDescriptorIndices[ --context->numFreeDescriptors ];
-
-                CD3DX12_CPU_DESCRIPTOR_HANDLE cpuHandle( context->srvDescriptorHeap->GetCPUDescriptorHandleForHeapStart(), descIdx, context->srcDescriptorSize );
-                *out_cpu_desc_handle = cpuHandle;
-
-                CD3DX12_GPU_DESCRIPTOR_HANDLE gpuHandle( context->srvDescriptorHeap->GetGPUDescriptorHandleForHeapStart(), descIdx, context->srcDescriptorSize );
-                *out_gpu_desc_handle = gpuHandle;
-
-            };
-
-            init_info.SrvDescriptorFreeFn = []( ImGui_ImplDX12_InitInfo* info, D3D12_CPU_DESCRIPTOR_HANDLE cpu_desc_handle, D3D12_GPU_DESCRIPTOR_HANDLE gpu_desc_handle )
-            {
-                ImGuiContext* context = reinterpret_cast<ImGuiContext*>( info->UserData );
-                SIZE_T descIdx = ( cpu_desc_handle.ptr - context->srvDescriptorHeap->GetCPUDescriptorHandleForHeapStart().ptr ) / context->srcDescriptorSize;
-                
-                if ( ( descIdx >= MAX_IMGUI_DESCRIPTOR_COUNT ) 
-                     || ( gpu_desc_handle.ptr - context->srvDescriptorHeap->GetGPUDescriptorHandleForHeapStart().ptr ) / context->srcDescriptorSize != descIdx )
-                {
-                    throw std::runtime_error( "ImGui_ImplDX12_InitInfo: Invalid SRV descriptor index" );
-                }
-                context->freeDescriptorIndices[ context->numFreeDescriptors++ ] = static_cast<UINT>(descIdx);
-            };
-
-            ImGui_ImplDX12_Init( &init_info );
-        }
-
-        void shutdown()
-        {
-            ImGui_ImplDX12_Shutdown();
-            srvDescriptorHeap.Reset();
-            numFreeDescriptors = 0;
-        }
-
-    } imguiContext;
+    ImGuiAppContext imguiContext;
 
 
     struct ViewParameters
@@ -236,64 +314,10 @@ public:
 
     
 
-    // synchronization objects
-    ComPtr<ID3D12Fence> fence;
-    HANDLE fenceEvent = nullptr;
-
-    static constexpr D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL_12_0;
-
-    static inline void ThrowIfFailed(HRESULT hr)
-    {
-        if (FAILED(hr))
-        {
-            static char s_str[64] = {};
-            sprintf_s(s_str, "**ERROR** Fatal Error with HRESULT of %08X\n", static_cast<unsigned int>(hr));
-#ifdef _DEBUG
-            OutputDebugStringA(s_str);
-            __debugbreak();
-#endif
-            sprintf_s(s_str, "Failure with HRESULT of %08X", static_cast<unsigned int>(hr));
-            
-            throw std::runtime_error(s_str);
-        }
-    } 
-
-    static inline HRESULT ReadFileToBlob(
-        const std::filesystem::path& path,
-        std::vector<BYTE>& blob)
-    {
-        std::ifstream file(path, std::ios::binary | std::ios::ate);
-        if (!file)
-            return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-
-        const std::streamsize size = file.tellg();
-        if (size < 0)
-            return E_FAIL;
-
-        file.seekg(0, std::ios::beg);
-
-        blob.resize(static_cast<size_t>(size));
-        if (!file.read(reinterpret_cast<char*>(blob.data()), size))
-        {
-            return E_FAIL;
-        }
-
-        return S_OK;
-    }
-
-    static inline D3D12_SUBRESOURCE_DATA BufferSubResourceData( const void* data, SIZE_T dataSize )
-    {
-        D3D12_SUBRESOURCE_DATA subresourceData = {};
-        subresourceData.pData = data;
-        subresourceData.RowPitch = dataSize;
-        subresourceData.SlicePitch = subresourceData.RowPitch;
-        return subresourceData;
-    }
-        
-
-    ComPtr<IDXGIAdapter4> GetAdapter();
     std::filesystem::path runtime_path;
 };
+
+#pragma endregion
 
 Application::ApplicationImpl::ApplicationImpl()
 {
@@ -382,6 +406,29 @@ void Application::ApplicationImpl::createCommandQueueObjects()
     ThrowIfFailed( commandList->Close() );
 }
 
+void Application::ApplicationImpl::createComputeCommandQueueObjects()
+{
+    D3D12_COMMAND_QUEUE_DESC queueDesc = {};
+
+    queueDesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+    queueDesc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+
+    ThrowIfFailed( device->CreateCommandQueue( &queueDesc, IID_PPV_ARGS( &csCommandQueue ) ) );
+    csCommandQueue->SetName( L"Direct3D 12 Compute Command Queue" );
+
+    ThrowIfFailed( device->CreateCommandAllocator( D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS( &csCommandAllocator ) ) );
+    csCommandAllocator->SetName( L"Direct3D 12 Compute Command Allocator" );
+
+    ThrowIfFailed( device->CreateCommandList( 0, D3D12_COMMAND_LIST_TYPE_COMPUTE, csCommandAllocator.Get(), nullptr, IID_PPV_ARGS( &csCommandList ) ) );
+    csCommandList->SetName( L"Direct3D 12 Compute Command List" );
+    ThrowIfFailed( csCommandList->Close() );
+
+    ThrowIfFailed( device->CreateFence( 0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS( &csFence ) ) );
+    csFence->SetName( L"Direct3D 12 Compute Fence" );
+
+    csFenceToWaitFor = 0;
+}
+
 
 void Application::ApplicationImpl::createSwapChain( HWND hwnd )
 {
@@ -439,9 +486,8 @@ void Application::ApplicationImpl::createSyncObjects()
 {
     ThrowIfFailed( device->CreateFence( frameContexts[ frameIndex ].fenceValue, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
     fence->SetName( L"Direct3D 12 Fence" );
-    frameContexts[ frameIndex ].fenceValue++;
 
-    fenceEvent = CreateEvent( nullptr, FALSE, FALSE, nullptr );
+    fenceEvent = wil::unique_handle( CreateEvent( nullptr, FALSE, FALSE, nullptr ) );
     if ( !fenceEvent )
     {
         ThrowIfFailed( HRESULT_FROM_WIN32( GetLastError() ) );
@@ -517,6 +563,10 @@ void Application::ApplicationImpl::createPipelineState()
 
     ThrowIfFailed( device->CreateGraphicsPipelineState( &psoDesc, IID_PPV_ARGS( &pipelineState ) ) );
 
+}
+
+void Application::ApplicationImpl::createComputePipelineState()
+{
     // Compute shader pipeline state
 
     CD3DX12_ROOT_PARAMETER1 csRootParameters[ 2 ] = {};
@@ -559,26 +609,41 @@ void Application::ApplicationImpl::uploadResourceData(ComPtr<ID3D12Resource> res
         nullptr,
         IID_PPV_ARGS( &uploadBuffer ) ) );
 
-    ThrowIfFailed( frameContexts[ frameIndex ].commandAllocator->Reset());
+    ComPtr<ID3D12CommandAllocator> uploadCommandAllocator;
+    ThrowIfFailed( device->CreateCommandAllocator( D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&uploadCommandAllocator) ) );
+    ComPtr<ID3D12GraphicsCommandList> uploadCommandList;
+    ThrowIfFailed( device->CreateCommandList( 0, D3D12_COMMAND_LIST_TYPE_DIRECT,  uploadCommandAllocator.Get(), nullptr, IID_PPV_ARGS(&uploadCommandList)));
+    ThrowIfFailed( uploadCommandList->Close() );
 
-    ThrowIfFailed( commandList->Reset( frameContexts[ frameIndex ].commandAllocator.Get(), nullptr ) );
+    ThrowIfFailed( uploadCommandAllocator->Reset());
+    ThrowIfFailed( uploadCommandList->Reset( uploadCommandAllocator.Get(), nullptr ) );
     {
         auto barrier = CD3DX12_RESOURCE_BARRIER::Transition( resource.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST );
-        commandList->ResourceBarrier( 1, &barrier );
+        uploadCommandList->ResourceBarrier( 1, &barrier );
     }
 
-    UpdateSubresources( commandList.Get(), resource.Get(), uploadBuffer.Get(), 0, firstSubresource, numSubresources, subResourceData );
+    ComPtr<ID3D12Fence> uploadFence;
+    ThrowIfFailed( device->CreateFence( 0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS( &uploadFence ) ) );
+    wil::unique_handle uploadFenceEvent( CreateEvent( nullptr, FALSE, FALSE, "Upload Event" ) );
+
+
+
+    UpdateSubresources( uploadCommandList.Get(), resource.Get(), uploadBuffer.Get(), 0, firstSubresource, numSubresources, subResourceData );
     
     {
         auto barrier = CD3DX12_RESOURCE_BARRIER::Transition( resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST, stateAfter );
-        commandList->ResourceBarrier( 1, &barrier );
+        uploadCommandList->ResourceBarrier( 1, &barrier );
     }
 
-    ThrowIfFailed( commandList->Close() );
+    ThrowIfFailed( uploadCommandList->Close() );
 
-    commandQueue->ExecuteCommandLists( 1, CommandListCast( commandList.GetAddressOf() ) );
+    commandQueue->ExecuteCommandLists( 1, CommandListCast( uploadCommandList.GetAddressOf() ) );
 
-    waitFrame2Finish();
+    commandQueue->Signal( uploadFence.Get(), 1 );
+
+    ThrowIfFailed( uploadFence->SetEventOnCompletion( 1, uploadFenceEvent.get() ) );
+    
+    WaitForSingleObject( uploadFenceEvent.get(), INFINITE );
 
     uploadBuffer.Reset();
 }
@@ -672,7 +737,7 @@ void Application::ApplicationImpl::createWinSizedResources( UINT width, UINT hei
         &texHeapProps,
         D3D12_HEAP_FLAG_NONE,
         &textureDesc,
-        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         nullptr,
         IID_PPV_ARGS( &texture ) ) );
 
@@ -708,6 +773,7 @@ void Application::ApplicationImpl::initDX12(HWND hwnd)
 
     createDevice();
     createCommandQueueObjects();
+    createComputeCommandQueueObjects();
     createSwapChain(hwnd);
     createRTVHeap();
     createRTVs();
@@ -715,6 +781,7 @@ void Application::ApplicationImpl::initDX12(HWND hwnd)
     createCBVSRVUAVHeap();
     loadAssets();
     createPipelineState();
+    createComputePipelineState();
     initImGuiDx12();
 }
 
@@ -747,34 +814,40 @@ void Application::ApplicationImpl::cleanup()
 {
     waitFrame2Finish();
     imguiContext.shutdown();
-    CloseHandle( fenceEvent );
 }
 
 void Application::ApplicationImpl::waitFrame2Finish()
 {
-    //PIXScopedEvent( commandQueue.Get(), PIX_COLOR(255, 0, 0), L"Wait for frame to finish");
-    const UINT64 fenceToWaitFor = frameContexts[ frameIndex ].fenceValue;
-    ThrowIfFailed( commandQueue->Signal( fence.Get(), fenceToWaitFor ) );
-    if ( fence->GetCompletedValue() < fenceToWaitFor )
-    {
-        ThrowIfFailed( fence->SetEventOnCompletion( fenceToWaitFor, fenceEvent ) );
-        WaitForSingleObject( fenceEvent, INFINITE );
-    }
-    frameContexts[ frameIndex ].fenceValue++;
-}
+    PIXScopedEvent( commandQueue.Get(), PIX_COLOR(255, 0, 0), L"Wait for frame to finish");
 
-void Application::ApplicationImpl::nextFrame()
-{
-    PIXScopedEvent( commandQueue.Get(), PIX_COLOR(0, 255, 0), L"Next frame");
-    const UINT64 fenceToWaitFor = frameContexts[ frameIndex ].fenceValue;
-    ThrowIfFailed( commandQueue->Signal( fence.Get(), fenceToWaitFor ) );
-    frameIndex = swapChain->GetCurrentBackBufferIndex();
+    frameContexts[ frameIndex ].fenceValue = ++fenceToWaitFor;
+    ThrowIfFailed( commandQueue->Signal( fence.Get(), frameContexts[ frameIndex ].fenceValue ) );
     if ( fence->GetCompletedValue() < frameContexts[ frameIndex ].fenceValue )
     {
-        ThrowIfFailed( fence->SetEventOnCompletion( frameContexts[ frameIndex ].fenceValue, fenceEvent ) );
-        WaitForSingleObject( fenceEvent, INFINITE );
+        ThrowIfFailed( fence->SetEventOnCompletion( fenceToWaitFor, fenceEvent.get() ) );
+        WaitForSingleObject( fenceEvent.get(), INFINITE );
     }
-    frameContexts[ frameIndex ].fenceValue = fenceToWaitFor + 1;
+
+}
+
+void Application::ApplicationImpl::beginFrame()
+{
+    PIXScopedEvent( commandQueue.Get(), PIX_COLOR(255, 255, 0), L"beginFrame");
+
+    if ( fence->GetCompletedValue() < frameContexts[ frameIndex ].fenceValue )
+    {
+        ThrowIfFailed( fence->SetEventOnCompletion( frameContexts[ frameIndex ].fenceValue, fenceEvent.get() ) );
+        WaitForSingleObject( fenceEvent.get(), INFINITE );
+    }
+}
+
+void Application::ApplicationImpl::endFrame()
+{
+    PIXScopedEvent( commandQueue.Get(), PIX_COLOR(0, 255, 0), L"endFrame");
+
+    frameContexts[ frameIndex ].fenceValue = ++fenceToWaitFor;
+    ThrowIfFailed( commandQueue->Signal( fence.Get(), frameContexts[ frameIndex ].fenceValue ) );
+    frameIndex = swapChain->GetCurrentBackBufferIndex();
 }
 
 CD3DX12_SHADER_BYTECODE Application::ApplicationImpl::createShaderBytecode( std::string_view shaderFileName, std::vector<BYTE>& shaderRaw )
@@ -809,24 +882,9 @@ void Application::ApplicationImpl::recordCommandList()
     // Reset command allocator and command list
     ThrowIfFailed( frameContexts[ frameIndex ].commandAllocator->Reset());
     ThrowIfFailed( commandList->Reset( frameContexts[ frameIndex ].commandAllocator.Get(), pipelineState.Get()));
-    //PIXScopedEvent( commandList.Get(), PIX_COLOR( 255, 255, 0 ), L"Record command list" );
+
+    PIXBeginEvent( commandList.Get(), PIX_COLOR( 255, 255, 0 ), L"Record command list" );
     
-    commandList->SetDescriptorHeaps( 1, cbvSrvUavDescriptorHeap.GetAddressOf() );
-    
-    commandList->SetPipelineState( csPipelineState.Get() );
-    commandList->SetComputeRootSignature( csRootSignature.Get() );
-    commandList->SetComputeRootDescriptorTable( 0, CD3DX12_GPU_DESCRIPTOR_HANDLE( cbvSrvUavDescriptorHeap->GetGPUDescriptorHandleForHeapStart() ) );
-    commandList->SetComputeRootShaderResourceView( 1, CSParametersBufferSrv->GetGPUVirtualAddress() );
-
-    auto texturePS2UAV = CD3DX12_RESOURCE_BARRIER::Transition(
-        texture.Get(),
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-    );
-
-    commandList->ResourceBarrier(1, &texturePS2UAV);
-
-    commandList->Dispatch( ( viewport.Width + 7 ) / 8, ( viewport.Height + 7 ) / 8, 1 );
 
     auto textureUAV2PS = CD3DX12_RESOURCE_BARRIER::Transition(
         texture.Get(),
@@ -836,6 +894,7 @@ void Application::ApplicationImpl::recordCommandList()
 
     commandList->ResourceBarrier(1, &textureUAV2PS);
 
+    commandList->SetDescriptorHeaps( 1, cbvSrvUavDescriptorHeap.GetAddressOf() );
     commandList->SetPipelineState( pipelineState.Get() );
     commandList->SetGraphicsRootSignature( rootSignature.Get() );
     CD3DX12_GPU_DESCRIPTOR_HANDLE cbvSrvUavDescriptorHandle( cbvSrvUavDescriptorHeap->GetGPUDescriptorHandleForHeapStart() );
@@ -860,6 +919,13 @@ void Application::ApplicationImpl::recordCommandList()
 
     commandList->IASetPrimitiveTopology( D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST );
     commandList->DrawInstanced( 3, 1, 0, 0 );
+    auto texturePS2UAV = CD3DX12_RESOURCE_BARRIER::Transition(
+        texture.Get(),
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+    );
+
+    commandList->ResourceBarrier(1, &texturePS2UAV);
 
     renderImGui();
 
@@ -870,19 +936,46 @@ void Application::ApplicationImpl::recordCommandList()
     );
 
     commandList->ResourceBarrier( 1, &rtTransitionBarrier );
-
+    PIXEndEvent( commandList.Get() );
     ThrowIfFailed( commandList->Close() );
+}
+
+void Application::ApplicationImpl::recordComputeCommandList()
+{
+    ThrowIfFailed( csCommandAllocator->Reset() );
+    ThrowIfFailed( csCommandList->Reset( csCommandAllocator.Get(), csPipelineState.Get() ) );
+    
+    PIXBeginEvent( csCommandList.Get(), PIX_COLOR( 0, 0, 255 ), L"Compute" );
+
+    csCommandList->SetDescriptorHeaps( 1, cbvSrvUavDescriptorHeap.GetAddressOf() );
+
+    csCommandList->SetPipelineState( csPipelineState.Get() );
+    csCommandList->SetComputeRootSignature( csRootSignature.Get() );
+    csCommandList->SetComputeRootDescriptorTable( 0, CD3DX12_GPU_DESCRIPTOR_HANDLE( cbvSrvUavDescriptorHeap->GetGPUDescriptorHandleForHeapStart() ) );
+    csCommandList->SetComputeRootShaderResourceView( 1, CSParametersBufferSrv->GetGPUVirtualAddress() );
+
+    csCommandList->Dispatch( ( viewport.Width + 7 ) / 8, ( viewport.Height + 7 ) / 8, 1 );
+    PIXEndEvent( csCommandList.Get() );
+    ThrowIfFailed( csCommandList->Close() );
 }
 
 void Application::ApplicationImpl::render()
 {
-    nextFrame();
-    //PIXScopedEvent( commandQueue.Get(), PIX_COLOR( 0, 0, 255 ), L"Render" );
+    PIXScopedEvent( commandQueue.Get(), PIX_COLOR( 0, 0, 255 ), L"Render" );
+    beginFrame();
+
+    recordComputeCommandList();
+    csCommandQueue->ExecuteCommandLists( 1, CommandListCast( csCommandList.GetAddressOf() ) );
+    csCommandQueue->Signal( csFence.Get(), ++csFenceToWaitFor );
+
+    commandQueue->Wait( csFence.Get(), csFenceToWaitFor );
+
     recordCommandList();
 
     commandQueue->ExecuteCommandLists( 1, CommandListCast( commandList.GetAddressOf() ) );
 
     ThrowIfFailed( swapChain->Present( 1, 0 ) );
+    endFrame();
 }
 
 void Application::ApplicationImpl::renderImGui()
