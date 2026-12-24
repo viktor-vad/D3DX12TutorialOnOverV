@@ -56,15 +56,47 @@ static inline void ThrowIfFailed(HRESULT hr)
 {
     if (FAILED(hr))
     {
-        static char s_str[64] = {};
-        sprintf_s(s_str, "**ERROR** Fatal Error with HRESULT of %08X\n", static_cast<unsigned int>(hr));
+        LPSTR buffer = nullptr;
+
+        DWORD length = FormatMessageA(
+            FORMAT_MESSAGE_ALLOCATE_BUFFER |
+            FORMAT_MESSAGE_FROM_SYSTEM |
+            FORMAT_MESSAGE_IGNORE_INSERTS,
+            nullptr,
+            static_cast<DWORD>(hr),
+            0,
+            reinterpret_cast<LPSTR>(&buffer),
+            0,
+            nullptr
+        );
+
+        std::string message;
+
+        if (length != 0)
+        {
+            message.assign(buffer, length);
+            LocalFree(buffer);
+
+            // Remove trailing whitespace and newline characters.
+            const auto pos = message.find_last_not_of(" \r\n\t");
+            if (pos != std::string::npos)
+                message.resize(pos + 1);
+        }
+        else
+        {
+            char hex[11];
+            sprintf_s(hex, "0x%08lX",
+                       static_cast<unsigned long>(hr));
+
+            message = hex;
+        }
+        
 #ifdef _DEBUG
-        OutputDebugStringA(s_str);
+        OutputDebugStringA(message.c_str());
         __debugbreak();
 #endif
-        sprintf_s(s_str, "Failure with HRESULT of %08X", static_cast<unsigned int>(hr));
-
-        throw std::runtime_error(s_str);
+        
+        throw std::runtime_error(message);
     }
 } 
 
@@ -416,10 +448,10 @@ void Application::ApplicationImpl::createComputeCommandQueueObjects()
     ThrowIfFailed( device->CreateCommandQueue( &queueDesc, IID_PPV_ARGS( &csCommandQueue ) ) );
     csCommandQueue->SetName( L"Direct3D 12 Compute Command Queue" );
 
-    ThrowIfFailed( device->CreateCommandAllocator( D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS( &csCommandAllocator ) ) );
+    ThrowIfFailed( device->CreateCommandAllocator( D3D12_COMMAND_LIST_TYPE_DIRECT/*D3D12_COMMAND_LIST_TYPE_COMPUTE*/, IID_PPV_ARGS( &csCommandAllocator ) ) );
     csCommandAllocator->SetName( L"Direct3D 12 Compute Command Allocator" );
 
-    ThrowIfFailed( device->CreateCommandList( 0, D3D12_COMMAND_LIST_TYPE_COMPUTE, csCommandAllocator.Get(), nullptr, IID_PPV_ARGS( &csCommandList ) ) );
+    ThrowIfFailed( device->CreateCommandList( 0, D3D12_COMMAND_LIST_TYPE_DIRECT/*D3D12_COMMAND_LIST_TYPE_COMPUTE*/, csCommandAllocator.Get(), nullptr, IID_PPV_ARGS( &csCommandList ) ) );
     csCommandList->SetName( L"Direct3D 12 Compute Command List" );
     ThrowIfFailed( csCommandList->Close() );
 
@@ -843,6 +875,24 @@ void Application::ApplicationImpl::beginFrame()
 
 void Application::ApplicationImpl::endFrame()
 {
+    HRESULT hr = swapChain->Present( 1, 0 );
+
+    if (FAILED(hr) )
+    {
+        HRESULT reason = S_OK;
+        if ( DXGI_ERROR_DEVICE_REMOVED ==  hr || DXGI_ERROR_DEVICE_RESET == hr )
+        {
+            // The device has been removed.
+            // You should recreate the device and all its resources.
+            reason = device->GetDeviceRemovedReason();
+            ThrowIfFailed(reason);
+        }
+        else
+        {
+            ThrowIfFailed( hr );
+        }
+    }
+
     PIXScopedEvent( commandQueue.Get(), PIX_COLOR(0, 255, 0), L"endFrame");
 
     frameContexts[ frameIndex ].fenceValue = ++fenceToWaitFor;
@@ -965,16 +1015,18 @@ void Application::ApplicationImpl::render()
     beginFrame();
 
     recordComputeCommandList();
-    csCommandQueue->ExecuteCommandLists( 1, CommandListCast( csCommandList.GetAddressOf() ) );
+    /*csCommandQueue->ExecuteCommandLists( 1, CommandListCast( csCommandList.GetAddressOf() ) );
     csCommandQueue->Signal( csFence.Get(), ++csFenceToWaitFor );
 
-    commandQueue->Wait( csFence.Get(), csFenceToWaitFor );
+    commandQueue->Wait( csFence.Get(), csFenceToWaitFor );*/
+
+
+    commandQueue->ExecuteCommandLists( 1, CommandListCast( csCommandList.GetAddressOf() ) );
 
     recordCommandList();
 
     commandQueue->ExecuteCommandLists( 1, CommandListCast( commandList.GetAddressOf() ) );
 
-    ThrowIfFailed( swapChain->Present( 1, 0 ) );
     endFrame();
 }
 
