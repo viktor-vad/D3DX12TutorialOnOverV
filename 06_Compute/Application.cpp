@@ -43,7 +43,7 @@
 #include "imgui_impl_dx12.h"
 #include "imgui.h"
 
-extern "C" { __declspec(dllexport) extern const UINT D3D12SDKVersion = 619;}
+extern "C" { __declspec(dllexport) extern const UINT D3D12SDKVersion = 621;}
 
 extern "C" { __declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\"; }
 
@@ -930,8 +930,8 @@ void Application::ApplicationImpl::update(float ElapsedTimeInSec, float DeltaTim
 void Application::ApplicationImpl::recordCommandList()
 {
     // Reset command allocator and command list
-    ThrowIfFailed( frameContexts[ frameIndex ].commandAllocator->Reset());
-    ThrowIfFailed( commandList->Reset( frameContexts[ frameIndex ].commandAllocator.Get(), pipelineState.Get()));
+    //ThrowIfFailed( frameContexts[ frameIndex ].commandAllocator->Reset());
+    //ThrowIfFailed( commandList->Reset( frameContexts[ frameIndex ].commandAllocator.Get(), pipelineState.Get()));
 
     PIXBeginEvent( commandList.Get(), PIX_COLOR( 255, 255, 0 ), L"Record command list" );
     
@@ -992,21 +992,21 @@ void Application::ApplicationImpl::recordCommandList()
 
 void Application::ApplicationImpl::recordComputeCommandList()
 {
-    ThrowIfFailed( csCommandAllocator->Reset() );
-    ThrowIfFailed( csCommandList->Reset( csCommandAllocator.Get(), csPipelineState.Get() ) );
+    ThrowIfFailed( frameContexts[ frameIndex ].commandAllocator->Reset() );
+    ThrowIfFailed( commandList->Reset( frameContexts[ frameIndex ].commandAllocator.Get(), csPipelineState.Get() ) );
     
-    PIXBeginEvent( csCommandList.Get(), PIX_COLOR( 0, 0, 255 ), L"Compute" );
+    PIXBeginEvent( commandList.Get(), PIX_COLOR( 0, 0, 255 ), L"Compute" );
 
-    csCommandList->SetDescriptorHeaps( 1, cbvSrvUavDescriptorHeap.GetAddressOf() );
+    commandList->SetDescriptorHeaps( 1, cbvSrvUavDescriptorHeap.GetAddressOf() );
 
-    csCommandList->SetPipelineState( csPipelineState.Get() );
-    csCommandList->SetComputeRootSignature( csRootSignature.Get() );
-    csCommandList->SetComputeRootDescriptorTable( 0, CD3DX12_GPU_DESCRIPTOR_HANDLE( cbvSrvUavDescriptorHeap->GetGPUDescriptorHandleForHeapStart() ) );
-    csCommandList->SetComputeRootShaderResourceView( 1, CSParametersBufferSrv->GetGPUVirtualAddress() );
+    commandList->SetPipelineState( csPipelineState.Get() );
+    commandList->SetComputeRootSignature( csRootSignature.Get() );
+    commandList->SetComputeRootDescriptorTable( 0, CD3DX12_GPU_DESCRIPTOR_HANDLE( cbvSrvUavDescriptorHeap->GetGPUDescriptorHandleForHeapStart() ) );
+    commandList->SetComputeRootShaderResourceView( 1, CSParametersBufferSrv->GetGPUVirtualAddress() );
 
-    csCommandList->Dispatch( ( viewport.Width + 7 ) / 8, ( viewport.Height + 7 ) / 8, 1 );
-    PIXEndEvent( csCommandList.Get() );
-    ThrowIfFailed( csCommandList->Close() );
+    commandList->Dispatch( ( viewport.Width + 7 ) / 8, ( viewport.Height + 7 ) / 8, 1 );
+    PIXEndEvent( commandList.Get() );
+    //ThrowIfFailed( commandList->Close() );
 }
 
 void Application::ApplicationImpl::render()
@@ -1021,7 +1021,7 @@ void Application::ApplicationImpl::render()
     commandQueue->Wait( csFence.Get(), csFenceToWaitFor );*/
 
 
-    commandQueue->ExecuteCommandLists( 1, CommandListCast( csCommandList.GetAddressOf() ) );
+    //commandQueue->ExecuteCommandLists( 1, CommandListCast( csCommandList.GetAddressOf() ) );
 
     recordCommandList();
 

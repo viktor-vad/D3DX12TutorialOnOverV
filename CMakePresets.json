@@ -25,6 +25,15 @@
         }
       },
       {
+        "name": "vs2026-vcpkg",
+        "displayName": "Visual Studio 2026 with vcpkg",
+        "inherits": "windows-base",
+        "generator": "Visual Studio 18 2026",
+        "cacheVariables": {
+          "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+        }
+      },
+      {
         "name": "x64-debug",
         "displayName": "x64 Debug",
         "inherits": "windows-base",

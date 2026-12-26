@@ -16,7 +16,7 @@ void SDL_AppQuit(void *appstate, SDL_AppResult result);
 SDL_Window* window = nullptr;
 
 static constexpr uint32_t WIDTH = 1280;
-static constexpr uint32_t HEIGHT = 1120;
+static constexpr uint32_t HEIGHT = 560;
 
 extern bool SDLCALL WindowsMessageHook( void* userdata, MSG* msg );
 
@@ -40,8 +40,8 @@ SDL_AppResult SDL_AppInit( void** appstate, int argc, char** argv )
 
     SDL_SetStringProperty (windowProps, SDL_PROP_WINDOW_CREATE_TITLE_STRING, "D3DX12");
     SDL_SetBooleanProperty(windowProps, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
-    SDL_SetNumberProperty (windowProps, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER,  static_cast<Sint64>( WIDTH  * displayScale) );
-    SDL_SetNumberProperty (windowProps, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, static_cast<Sint64>( HEIGHT * displayScale) );
+    SDL_SetNumberProperty (windowProps, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER,  static_cast<Sint64>( WIDTH  ) );
+    SDL_SetNumberProperty (windowProps, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, static_cast<Sint64>( HEIGHT ) );
     SDL_SetBooleanProperty(windowProps, SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, true);
 
     window = SDL_CreateWindowWithProperties( windowProps );
